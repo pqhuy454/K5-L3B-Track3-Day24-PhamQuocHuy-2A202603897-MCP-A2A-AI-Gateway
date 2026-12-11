@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AG-UI: timeline điều tra và chat</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { margin: 0; padding: 12px; font-size: 14px; }
+  h1 { font-size: 17px; margin: 0 0 10px; }
+  h2 { font-size: 13px; margin: 0 0 6px; text-transform: uppercase; opacity: .7; }
+  .cols { display: grid; grid-template-columns: 3fr 2fr; gap: 12px; align-items: start; }
+  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+  .panel { border: 1px solid #8886; border-radius: 6px; padding: 10px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  button, input { font: inherit; padding: 4px 8px; }
+  input { flex: 1; min-width: 160px; }
+  ul { list-style: none; margin: 0; padding: 0; max-height: 420px; overflow: auto; }
+  li { padding: 3px 0; border-bottom: 1px solid #8883; }
+  .badge { padding: 1px 7px; border-radius: 10px; background: #8883; font-size: 12px; margin-left: 4px; }
+  .retry { background: #e8a30066; }
+  .ok { background: #2e9e4a44; }
+  .bad { background: #c0392b55; }
+  .muted { opacity: .65; }
+  code { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+  #chat { max-height: 320px; overflow: auto; margin-bottom: 8px; }
+  .msg { padding: 4px 8px; margin: 3px 0; border-radius: 6px; white-space: pre-wrap; }
+  .user { background: #3b82f633; margin-left: 24px; }
+  .assistant { background: #8882; margin-right: 24px; }
+  .error { background: #c0392b44; }
+  #status { margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<h1>Điều tra case theo thời gian thực (AG-UI)</h1>
+<div class="cols">
+  <section class="panel" aria-label="Timeline điều tra">
+    <h2>Timeline điều tra</h2>
+    <div class="row">
+      <input id="caseInput" list="caseList" placeholder="L3A_MOCK_021" aria-label="case id">
+      <datalist id="caseList"></datalist>
+      <button id="runBtn" type="button">Điều tra</button>
+    </div>
+    <div id="status" class="muted">Chưa chạy.</div>
+    <h2>Step</h2>
+    <ul id="steps"></ul>
+    <h2 style="margin-top:10px">Lời gọi MCP</h2>
+    <ul id="tools"></ul>
+    <h2 style="margin-top:10px">Trace</h2>
+    <ul id="timeline"></ul>
+  </section>
+  <section class="panel" aria-label="Chat">
+    <h2>Chat (chỉ trả lời từ kết quả đã có)</h2>
+    <div id="chat"></div>
+    <div class="row">
+      <input id="chatInput" placeholder="Hoàn bao nhiêu? Ai chịu trách nhiệm? Bằng chứng nào?"
+             aria-label="câu hỏi" disabled>
+      <button id="askBtn" type="button" disabled>Hỏi</button>
+    </div>
+  </section>
+</div>
+<script>
+"use strict";
+// Dữ liệu chỉ vào DOM qua textContent. SSE tự parse từ fetch + ReadableStream.
+var threadId = "thread_" + Math.random().toString(36).slice(2, 10);
+var state = null;
+var busy = false;
+var toolNodes = {};
+var stepNodes = {};
+var messageNodes = {};
+
+function el(tag, text, cls) {
+  var n = document.createElement(tag);
+  if (text !== undefined && text !== null) { n.textContent = String(text); }
+  if (cls) { n.className = cls; }
+  return n;
+}
+function $(id) { return document.getElementById(id); }
+
+function applyPatch(doc, patch) {
+  patch.forEach(function (op) {
+    var parts = op.path.split("/").filter(function (p) { return p !== ""; });
+    var target = doc;
+    for (var i = 0; i < parts.length - 1; i++) { target = target[parts[i]]; }
+    var last = parts[parts.length - 1];
+    if (op.op === "add" || op.op === "replace") {
+      if (Array.isArray(target)) {
+        if (last === "-") { target.push(op.value); }
+        else if (op.op === "add") { target.splice(Number(last), 0, op.value); }
+        else { target[Number(last)] = op.value; }
+      } else { target[last] = op.value; }
+    } else if (op.op === "remove") {
+      if (Array.isArray(target)) { target.splice(Number(last), 1); } else { delete target[last]; }
+    }
+  });
+}
+
+function setStatus(text, cls) { var s = $("status"); s.textContent = text; s.className = cls || "muted"; }
+
+function addChat(role, text) {
+  var m = el("div", text, "msg " + role);
+  $("chat").appendChild(m);
+  $("chat").scrollTop = $("chat").scrollHeight;
+  return m;
+}
+
+function renderTimeline() {
+  var ul = $("timeline");
+  ul.textContent = "";
+  ((state && state.timeline) || []).forEach(function (e) {
+    var li = el("li", null);
+    li.appendChild(el("span", e.event_type));
+    li.appendChild(el("span", e.actor, "badge"));
+    var extra = e.decision_code || e.tool_name || "";
+    if (extra) { li.appendChild(el("span", extra, "badge")); }
+    ul.appendChild(li);
+  });
+}
+
+function handle(ev) {
+  switch (ev.type) {
+    case "RUN_STARTED": setStatus("Đang chạy...", "muted"); break;
+    case "STATE_SNAPSHOT": state = ev.snapshot; renderTimeline(); break;
+    case "STATE_DELTA": if (state) { applyPatch(state, ev.delta); renderTimeline(); } break;
+    case "STEP_STARTED": {
+      var s = el("li", ev.stepName); s.appendChild(el("span", "đang chạy", "badge"));
+      stepNodes[ev.stepName] = s; $("steps").appendChild(s); break;
+    }
+    case "STEP_FINISHED": {
+      var n = stepNodes[ev.stepName];
+      if (n) { n.lastChild.textContent = "xong"; n.lastChild.className = "badge ok"; }
+      break;
+    }
+    case "TOOL_CALL_START": {
+      var li = el("li", ev.toolCallName); li.appendChild(el("span", "...", "badge"));
+      toolNodes[ev.toolCallId] = { li: li, args: "" }; $("tools").appendChild(li); break;
+    }
+    case "TOOL_CALL_ARGS": if (toolNodes[ev.toolCallId]) { toolNodes[ev.toolCallId].args += ev.delta; } break;
+    case "TOOL_CALL_END": {
+      var t = toolNodes[ev.toolCallId];
+      if (t) { t.li.appendChild(el("code", " " + t.args)); }
+      break;
+    }
+    case "TOOL_CALL_RESULT": {
+      var r = toolNodes[ev.toolCallId]; if (!r) { break; }
+      var info = JSON.parse(ev.content);
+      var badge = r.li.querySelector(".badge");
+      badge.textContent = info.ok ? (info.found === false ? "found=false" : "ok") : "lỗi " + info.error_kind;
+      badge.className = "badge " + (info.ok ? "ok" : "bad");
+      if (info.retries > 0) { r.li.appendChild(el("span", "retry x" + info.retries, "badge retry")); }
+      if (info.evidence_ref) { r.li.appendChild(el("code", " " + info.evidence_ref)); }
+      break;
+    }
+    case "TEXT_MESSAGE_START": messageNodes[ev.messageId] = addChat("assistant", ""); break;
+    case "TEXT_MESSAGE_CONTENT": if (messageNodes[ev.messageId]) { messageNodes[ev.messageId].textContent += ev.delta; } break;
+    case "RUN_FINISHED":
+      setStatus(state && state.status === "done" ? "Điều tra xong." : "Xong.", "ok badge");
+      $("chatInput").disabled = false; $("askBtn").disabled = false; break;
+    case "RUN_ERROR": setStatus("Lỗi: " + ev.message, "bad badge"); addChat("error", "Lỗi: " + ev.message); break;
+  }
+}
+
+function runAgent(content, forwardedProps) {
+  if (busy) { return Promise.resolve(); }
+  busy = true;
+  $("runBtn").disabled = true; $("askBtn").disabled = true;
+  var body = {
+    threadId: threadId, runId: "run_" + Math.random().toString(36).slice(2, 10),
+    messages: [{ id: "msg_" + Date.now(), role: "user", content: content }],
+    state: {}, tools: [], context: [], forwardedProps: forwardedProps || {}
+  };
+  return fetch("/agent", { method: "POST", headers: { "Content-Type": "application/json" },
+                           body: JSON.stringify(body) })
+    .then(function (resp) {
+      if (!resp.ok) { throw new Error("HTTP " + resp.status); }
+      var reader = resp.body.getReader();
+      var decoder = new TextDecoder();
+      var buffer = "";
+      function pump() {
+        return reader.read().then(function (chunk) {
+          if (chunk.done) { return; }
+          buffer += decoder.decode(chunk.value, { stream: true });
+          var frames = buffer.split("\n\n");
+          buffer = frames.pop();
+          frames.forEach(function (frame) {
+            frame.split("\n").forEach(function (line) {
+              if (line.indexOf("data: ") === 0) { handle(JSON.parse(line.slice(6))); }
+            });
+          });
+          return pump();
+        });
+      }
+      return pump();
+    })
+    .catch(function (err) { setStatus("Lỗi: " + err.message, "bad badge"); })
+    .then(function () {
+      busy = false; $("runBtn").disabled = false;
+      $("askBtn").disabled = $("chatInput").disabled;
+    });
+}
+
+$("runBtn").addEventListener("click", function () {
+  var id = $("caseInput").value.trim();
+  if (!id) { return; }
+  $("steps").textContent = ""; $("tools").textContent = ""; $("timeline").textContent = "";
+  stepNodes = {}; toolNodes = {}; state = null;
+  addChat("user", "Điều tra " + id);
+  runAgent(id, { case_id: id });
+});
+
+function ask() {
+  var q = $("chatInput").value.trim();
+  if (!q) { return; }
+  $("chatInput").value = "";
+  addChat("user", q);
+  runAgent(q, {});
+}
+$("askBtn").addEventListener("click", ask);
+$("chatInput").addEventListener("keydown", function (e) { if (e.key === "Enter") { ask(); } });
+
+fetch("/cases").then(function (r) { return r.json(); }).then(function (ids) {
+  var dl = $("caseList");
+  ids.forEach(function (id) { var o = document.createElement("option"); o.value = id; dl.appendChild(o); });
+});
+</script>
+</body>
+</html>
